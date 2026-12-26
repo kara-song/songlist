@@ -74,7 +74,7 @@ const ROMAJI_DIGRAPHS = {
     'ふぁ': 'fa',  'ふぃ': 'fi',  'ふぇ': 'fe',  'ふぉ': 'fo', 'ふゅ': 'fyu',
     'ゔぁ': 'va',  'ゔぃ': 'vi',  'ゔぇ': 've',  'ゔぉ': 'vo',
     'てぃ': 'ti',  'でぃ': 'di',  'とぅ': 'tu',  'どぅ': 'du', 'でゅ': 'dyu',
-    'うぃ': 'wi',  'うぇ': 'we',  'うぉ': 'wo',
+    'うぃ': 'wi',  'うぇ': 'we',  'うぉ': 'wo',  'いぇ': 'ye',
     'つぁ': 'tsa', 'つぃ': 'tsi', 'つぇ': 'tse', 'つぉ': 'tso'
 };
 
@@ -96,7 +96,7 @@ const ROMAJI_MONO = {
     'わ': 'wa', 'ゐ': 'i', 'ゑ': 'e', 'を': 'o', 'ん': 'n',
     'ぁ': 'a', 'ぃ': 'i', 'ぅ': 'u', 'ぇ': 'e', 'ぉ': 'o',
     'ゃ': 'ya', 'ゅ': 'yu', 'ょ': 'yo', 'ゎ': 'wa',
-    'ゔ': 'vu'
+    'ゔ': 'vu', 'ゕ': 'ka', 'ゖ': 'ke'
 };
 
 const HAS_HIRAGANA_RE = /[\u3041-\u3096\u309d\u309e\u30fc]/;
@@ -227,15 +227,15 @@ self.onmessage = function (event) {
 };
 
 // Reads KaraPlayer's export (Setup > Library > Export library JSON, with
-// "Compress for GitHub" on). The full library is about 65 MB unpacked, so it
-// is read as it arrives: the export has one song per line. Without that file
-// the older, uncompressed KaraokeList_Auto.json is used.
+// "Compress for GitHub" on). The full library is over 20 MB unpacked, so it is
+// read as it arrives: the export has one entry per line. Without that file the
+// older, uncompressed KaraokeList_Auto.json is used.
 async function readSongs(add) {
     let response = await fetch('KaraokeList_Auto.json.gz');
     if (response.status === 404) {
         response = await fetch('KaraokeList_Auto.json');
         if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-        for (const song of await response.json()) add(song);
+        for (const entry of await response.json()) addEntry(entry, add);
         return;
     }
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
@@ -263,7 +263,7 @@ async function readSongs(add) {
     let rest = '';
     const addLine = line => {
         const text = line.trim().replace(/,$/, '');
-        if (text && text !== '[' && text !== ']') add(JSON.parse(text));
+        if (text && text !== '[' && text !== ']') addEntry(JSON.parse(text), add);
     };
     for (;;) {
         const { done, value } = await reader.read();
@@ -273,6 +273,30 @@ async function readSongs(add) {
         lines.forEach(addLine);
     }
     addLine(rest);
+}
+
+// An entry is one song or, in newer exports, all library songs of one artist:
+// [artist, readings, code, title, readings, code, title, readings, ...]
+function addEntry(entry, add) {
+    if (!Array.isArray(entry)) {
+        add(entry);
+        return;
+    }
+    const [artist, artistReadings] = entry;
+    for (let i = 2; i < entry.length; i += 3) {
+        const [code, title, titleReadings] = entry.slice(i, i + 3);
+        add({
+            Source: 'KaraPlayer',
+            Number: code,
+            TitleAndArtist: artist ? `${title} / ${artist}` : title,
+            Romaji: `${titleReadings} ${artistReadings}`.trim()
+        });
+    }
+}
+
+// Long vowels are often typed short: "tokyo" for "toukyou".
+function shortenVowels(romaji) {
+    return romaji.replace(/ou|([aeiou])\1/g, m => m[0]);
 }
 
 function indexSong(song) {
@@ -291,10 +315,21 @@ function indexSong(song) {
 
     const normTitle = normalize(titleAndArtist);
     const fields = new Set([normTitle, kanaToRomaji(normTitle)]);
+    // A title or artist with kana is found without its spaces and marks too:
+    // "東 京の…" by "東京". KaraPlayer leaves these spellings to this page.
+    const joined = normTitle.split(/[/⧸]/).map(part => part.replace(/[^\p{L}\p{N}]+/gu, ''));
+    for (const part of joined) if (HAS_HIRAGANA_RE.test(part)) {
+        fields.add(kanaToRomaji(part));
+        fields.add(shortenVowels(kanaToRomaji(part)));
+    }
     if (song.Romaji) {
         // KaraPlayer lists each reading as one word: "binetsunotsuki harunaruna".
         const romaji = normalize(song.Romaji);
-        for (const reading of song.Source ? romaji.split(' ') : [romaji]) fields.add(reading);
+        for (const reading of song.Source ? romaji.split(' ') : [romaji]) {
+            fields.add(reading);
+            // Not for words the title has in Latin letters, or "red" would find "CREED".
+            if (!joined.some(part => part.includes(reading))) fields.add(shortenVowels(reading));
+        }
     }
 
     return {

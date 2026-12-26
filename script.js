@@ -97,7 +97,7 @@ document.addEventListener('DOMContentLoaded', () => {
         searchInput.disabled = true;
 
         if (window.Worker) {
-            songWorker = new Worker('filterWorker.js?v=2');
+            songWorker = new Worker('filterWorker.js?v=3');
 
             // Handle messages from the worker
             songWorker.onmessage = function(event) {
