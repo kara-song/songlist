@@ -7,9 +7,9 @@
 //   2. kanaToRomaji()   – Hepburn-ish romaji for any kana runs, so "inochi"
 //                         matches いのち / イノチ. Kanji passes through
 //                         unchanged (the exported `Romaji` field covers kanji
-//                         when the desktop tool provides it).
+//                         when KaraPlayer provides it).
 //   3. Strict matching  – every query token must appear (substring) in the
-//                         song's haystack (title + romaji + song code).
+//                         song's haystack (title + romaji) or its code.
 //   4. Fuzzy fallback   – only when strict matching finds nothing: tokens may
 //                         match words with 1–2 typos (bounded edit distance).
 //
@@ -214,159 +214,237 @@ function tokenVariants(token) {
 // Worker protocol
 // ---------------------------------------------------------------------------
 
+const MAX_DISPLAY_ITEMS = 450; // Max songs sent back for the table
+
 self.onmessage = function (event) {
     if (event.data.type === 'load') {
-        loadSongs(event.data.songs);
+        loadSongs().catch(error => {
+            self.postMessage({ type: 'error', message: error.message });
+        });
     } else if (event.data.type === 'filter') {
         filterSongs(event.data.term);
     }
 };
 
-function loadSongs(songs) {
-    allSongsData = songs.map((song, index) => {
-        const titleAndArtist = String(song.TitleAndArtist || 'Unknown Title');
-        const songCode = String(song.SongCode || 'N/A');
+// Reads KaraPlayer's export (Setup > Library > Export library JSON, with
+// "Compress for GitHub" on). The full library is about 65 MB unpacked, so it
+// is read as it arrives: the export has one song per line. Without that file
+// the older, uncompressed KaraokeList_Auto.json is used.
+async function readSongs(add) {
+    let response = await fetch('KaraokeList_Auto.json.gz');
+    if (response.status === 404) {
+        response = await fetch('KaraokeList_Auto.json');
+        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+        for (const song of await response.json()) add(song);
+        return;
+    }
+    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
-        const normTitle = normalize(titleAndArtist);
-        const clientRomaji = kanaToRomaji(normTitle);
+    let stream = response.body;
+    // A server that says so in this header has the browser unpack the file.
+    if (!response.headers.get('Content-Encoding')) {
+        const size = Number(response.headers.get('Content-Length'));
+        let received = 0;
+        let shown = 0;
+        stream = stream.pipeThrough(new TransformStream({
+            transform(chunk, controller) {
+                received += chunk.length;
+                const percent = size ? Math.floor(received / size * 100) : 0;
+                if (percent > shown) {
+                    shown = percent;
+                    self.postMessage({ type: 'progress', percent });
+                }
+                controller.enqueue(chunk);
+            }
+        })).pipeThrough(new DecompressionStream('gzip'));
+    }
 
-        // Optional kanji-aware romaji exported by the desktop tool.
-        const exportedRomaji = song.Romaji ? normalize(String(song.Romaji)) : null;
+    const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = '';
+    const addLine = line => {
+        const text = line.trim().replace(/,$/, '');
+        if (text && text !== '[' && text !== ']') add(JSON.parse(text));
+    };
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const lines = (rest + value).split('\n');
+        rest = lines.pop();
+        lines.forEach(addLine);
+    }
+    addLine(rest);
+}
 
-        const fields = [normTitle];
-        if (clientRomaji !== normTitle) fields.push(clientRomaji);
-        if (exportedRomaji && exportedRomaji !== normTitle) fields.push(exportedRomaji);
+function indexSong(song) {
+    // Only YouTube videos can play online. Lists from before KaraPlayer have
+    // no Source: every song in them is a video.
+    const fromYouTube = !song.Source || song.Source === 'YT';
+    const songCode = String((fromYouTube ? song.SongCode : song.Number) || 'N/A');
 
-        const words = new Set();
-        for (const f of fields) for (const w of splitWords(f)) words.add(w);
+    // KaraPlayer ends its own songs' titles with the code, e.g. " [JP 100307]".
+    // The code has its own column here.
+    let titleAndArtist = String(song.TitleAndArtist || 'Unknown Title');
+    const suffix = ` [${song.Source} ${song.Number}]`;
+    if (!fromYouTube && titleAndArtist.endsWith(suffix)) {
+        titleAndArtist = titleAndArtist.slice(0, -suffix.length);
+    }
 
-        const normCode = normalize(songCode);
+    const normTitle = normalize(titleAndArtist);
+    const fields = new Set([normTitle, kanaToRomaji(normTitle)]);
+    if (song.Romaji) {
+        // KaraPlayer lists each reading as one word: "binetsunotsuki harunaruna".
+        const romaji = normalize(song.Romaji);
+        for (const reading of song.Source ? romaji.split(' ') : [romaji]) fields.add(reading);
+    }
 
-        return {
-            DateString: String(song.DateString || 'N/A'),
-            SongCode: songCode,
-            TitleAndArtist: titleAndArtist,
-            // Set by the desktop tool for カラオケ歌っちゃ王 videos (Japanese-only
-            // on-screen lyrics). Omitted from the JSON when false, so coerce.
-            JapaneseOnly: song.JapaneseOnly === true,
-            _fields: fields,
-            _haystack: fields.join('\n') + '\n' + normCode,
-            _searchCode: normCode,
-            _words: [...words],
-            _originalIndex: index
-        };
+    return {
+        SongCode: songCode,
+        TitleAndArtist: titleAndArtist,
+        // Set by the desktop tool for カラオケ歌っちゃ王 videos (Japanese-only
+        // on-screen lyrics). Omitted from the JSON when false, so coerce.
+        JapaneseOnly: song.JapaneseOnly === true,
+        Video: fromYouTube && /^[\w-]{11}$/.test(songCode),
+        _date: fromYouTube ? String(song.DateString || '') : '',
+        _library: !fromYouTube,
+        _searchCode: songCode.toLowerCase(),
+        // One field per line, so a line break marks where each one starts and ends.
+        _haystack: '\n' + [...fields].join('\n') + '\n'
+    };
+}
+
+// The order of songs that match a search equally well: the library's own songs
+// from A to Z, then the videos, newest first.
+function sortSongs(songs) {
+    const sortKeys = new Map();
+    for (const song of songs) {
+        const title = song._haystack.slice(1, song._haystack.indexOf('\n', 1));
+        const key = title.replace(/^[^\p{L}\p{N}]+/u, ''); // "(Sittin' On) The Dock" goes under S
+        sortKeys.set(song, (/^[a-z]/.test(key) ? '0' : '1') + key); // A-Z before numbers and other scripts
+    }
+    songs.sort((a, b) => {
+        if (a._library !== b._library) return a._library ? -1 : 1;
+        if (a._date !== b._date) return a._date > b._date ? -1 : 1;
+        const keyA = sortKeys.get(a);
+        const keyB = sortKeys.get(b);
+        if (keyA !== keyB) return keyA < keyB ? -1 : 1;
+        return a._searchCode < b._searchCode ? -1 : 1;
     });
+}
 
-    allSongsData.sort((a, b) => {
-        if (a.DateString > b.DateString) return -1;
-        if (a.DateString < b.DateString) return 1;
-        if (a.TitleAndArtist < b.TitleAndArtist) return -1;
-        if (a.TitleAndArtist > b.TitleAndArtist) return 1;
-        return a._originalIndex - b._originalIndex;
-    });
-
-    // Build the unique-word index AFTER sorting so the stored indices point
-    // at the songs' final positions in allSongsData.
-    wordIndex = new Map();
-    allSongsData.forEach((song, idx) => {
-        for (const w of song._words) {
-            let list = wordIndex.get(w);
-            if (!list) wordIndex.set(w, list = []);
-            list.push(idx);
-        }
-    });
-
+async function loadSongs() {
+    const songs = [];
+    await readSongs(song => songs.push(indexSong(song)));
+    sortSongs(songs);
+    allSongsData = songs;
     self.postMessage({ type: 'loaded', totalSongs: allSongsData.length });
 }
 
 function filterSongs(rawTerm) {
-    const term = String(rawTerm || '').trim();
+    const fullTerm = normalize(String(rawTerm || '').trim());
+    const tokens = splitOnSpace(fullTerm);
 
-    if (!term) {
-        self.postMessage({ type: 'results', songs: publicSongs(allSongsData), term: '', tokens: [], fuzzy: false });
+    if (tokens.length === 0) {
+        // Before a search the page opens with the newest videos.
+        const videos = allSongsData.filter(song => !song._library);
+        const library = allSongsData.filter(song => song._library);
+        postResults([...videos, ...library], [], false);
         return;
     }
 
-    const fullTerm = normalize(term);
-    const fullVariants = tokenVariants(fullTerm);
-    const tokens = splitOnSpace(fullTerm);
     const variantsPerToken = tokens.map(tokenVariants);
+    // The readings from KaraPlayer have no spaces, so try the search without them too.
+    const fullVariants = [...new Set([...tokenVariants(fullTerm), ...tokenVariants(tokens.join(''))])];
 
     // ---- Pass 1: strict (every token is a substring somewhere) ----
-    let matches = [];
+    // Songs are grouped by score. Each group keeps the order of the list.
+    const groups = [];
     for (const song of allSongsData) {
-        let ok = true;
-        for (const variants of variantsPerToken) {
-            if (!variants.some(v => song._haystack.includes(v))) { ok = false; break; }
-        }
-        if (ok) matches.push({ song, score: scoreStrict(song, variantsPerToken, fullVariants), edits: 0 });
+        if (!variantsPerToken.every(variants => containsAny(song, variants))) continue;
+        const score = scoreStrict(song, variantsPerToken, fullVariants);
+        (groups[score] ||= []).push(song);
     }
-
+    let matches = groups.flat();
     let fuzzy = false;
 
     // ---- Pass 2: fuzzy fallback, only when strict found nothing ----
-    if (matches.length === 0 && fullTerm.length >= 3) {
+    // A number is a song code, and a similar code is a different song.
+    if (matches.length === 0 && fullTerm.length >= 3 && !/^\d+$/.test(fullTerm)) {
         fuzzy = true;
-
-        // For each token, map songIdx -> fewest edits, via the unique-word index.
-        const tokenMaps = variantsPerToken.map(variants => {
-            const map = new Map();
-            for (const [word, songIdxs] of wordIndex) {
-                let best = Infinity;
-                for (const v of variants) {
-                    if (word.startsWith(v)) { best = 0; break; }
-                    const k = maxEditsFor(v);
-                    if (k === 0) continue;
-                    const d = boundedFuzzyDistance(v, word, k);
-                    if (d < best) best = d;
-                }
-                if (best === Infinity) continue;
-                for (const idx of songIdxs) {
-                    const prev = map.get(idx);
-                    if (prev === undefined || best < prev) map.set(idx, best);
-                }
-            }
-            return map;
-        });
-
-        // Candidates: any song that fuzzy-matched at least one token. Then
-        // verify every token matches it (fuzzily via the map, or as a plain
-        // substring for mid-word hits the word index can't see).
-        const candidates = new Set();
-        for (const map of tokenMaps) for (const idx of map.keys()) candidates.add(idx);
-
-        for (const idx of candidates) {
-            const song = allSongsData[idx];
-            let totalEdits = 0;
-            let ok = true;
-            for (let i = 0; i < variantsPerToken.length; i++) {
-                let edits = tokenMaps[i].get(idx);
-                if (edits === undefined) {
-                    edits = variantsPerToken[i].some(v => song._haystack.includes(v))
-                        ? 0 : Infinity;
-                }
-                if (edits === Infinity) { ok = false; break; }
-                totalEdits += edits;
-            }
-            if (ok) matches.push({ song, score: 10 + totalEdits, edits: totalEdits });
-        }
+        matches = fuzzyMatches(variantsPerToken);
     }
 
-    matches.sort((a, b) => {
-        if (a.score !== b.score) return a.score - b.score;
-        if (a.song.DateString !== b.song.DateString) {
-            return a.song.DateString > b.song.DateString ? -1 : 1;
+    postResults(matches, tokens, fuzzy);
+}
+
+function containsAny(song, variants) {
+    return variants.some(v => song._haystack.includes(v) || song._searchCode.includes(v));
+}
+
+function fuzzyMatches(variantsPerToken) {
+    if (wordIndex.size === 0) buildWordIndex();
+
+    // For each token, map songIdx -> fewest edits, via the unique-word index.
+    const tokenMaps = variantsPerToken.map(variants => {
+        const map = new Map();
+        const tests = variants.map(v => ({ v, k: maxEditsFor(v), pieces: tokenPieces(v) }));
+        for (const [word, songIdxs] of wordIndex) {
+            let best = Infinity;
+            for (const { v, k, pieces } of tests) {
+                if (word.startsWith(v)) { best = 0; break; }
+                if (k === 0 || word.length < v.length - k) continue;
+                if (!pieces.some(piece => word.includes(piece))) continue;
+                // Only the start of a longer word can match.
+                best = Math.min(best, boundedFuzzyDistance(v, word.slice(0, v.length + k), k));
+            }
+            if (best === Infinity) continue;
+            for (const idx of songIdxs) {
+                const prev = map.get(idx);
+                if (prev === undefined || best < prev) map.set(idx, best);
+            }
         }
-        return a.song._originalIndex - b.song._originalIndex;
+        return map;
     });
 
-    self.postMessage({
-        type: 'results',
-        songs: publicSongs(matches.map(m => m.song)),
-        term: term,
-        tokens: tokens,
-        fuzzy: fuzzy
+    // Candidates: any song that fuzzy-matched at least one token. Then
+    // verify every token matches it (fuzzily via the map, or as a plain
+    // substring for mid-word hits the word index can't see).
+    const candidates = new Set();
+    for (const map of tokenMaps) for (const idx of map.keys()) candidates.add(idx);
+
+    const matches = [];
+    for (const idx of candidates) {
+        let totalEdits = 0;
+        for (let i = 0; i < variantsPerToken.length; i++) {
+            totalEdits += tokenMaps[i].get(idx)
+                ?? (containsAny(allSongsData[idx], variantsPerToken[i]) ? 0 : Infinity);
+        }
+        if (totalEdits !== Infinity) matches.push({ idx, totalEdits });
+    }
+    matches.sort((a, b) => a.totalEdits - b.totalEdits || a.idx - b.idx);
+    return matches.map(m => allSongsData[m.idx]);
+}
+
+// Built on the first misspelled search, so the page is ready sooner.
+function buildWordIndex() {
+    allSongsData.forEach((song, idx) => {
+        for (const word of new Set(splitWords(song._haystack))) {
+            const list = wordIndex.get(word);
+            if (list) list.push(idx);
+            else wordIndex.set(word, [idx]);
+        }
     });
+}
+
+// With k typos allowed, at least one of k + 1 pieces of the token is intact.
+// Looking for those first skips the slow comparison for nearly every word.
+function tokenPieces(token) {
+    const count = maxEditsFor(token) + 1;
+    const pieces = [];
+    for (let i = 0; i < count; i++) {
+        pieces.push(token.slice(
+            Math.floor(i * token.length / count), Math.floor((i + 1) * token.length / count)));
+    }
+    return pieces;
 }
 
 function splitOnSpace(str) {
@@ -374,35 +452,55 @@ function splitOnSpace(str) {
 }
 
 // Lower score = better match.
-//   0 exact title, 1 title prefix, 2 every token starts a *meaningful* word,
-//   3 every token starts a word, 4 song-code hit, 5 substring match anywhere.
+//   0 exact song code, 1 exact title, 2 title prefix, 3 every token starts a
+//   *meaningful* word, 4 every token starts a word, 5 song-code hit,
+//   6 substring match anywhere.
 function scoreStrict(song, variantsPerToken, fullVariants) {
-    for (const fv of fullVariants) {
-        if (song._fields.some(f => f === fv)) return 0;
-    }
-    for (const fv of fullVariants) {
-        if (song._fields.some(f => f.startsWith(fv))) return 1;
-    }
+    const text = song._haystack;
+    if (fullVariants.includes(song._searchCode)) return 0;
+    // KaraPlayer writes its own songs as "Title / Artist".
+    if (fullVariants.some(fv => text.includes(`\n${fv}\n`) || text.includes(`\n${fv} / `))) return 1;
+    if (fullVariants.some(fv => text.includes(`\n${fv}`))) return 2;
 
-    const startsWord = variants => song._words.some(
-        w => variants.some(v => w.startsWith(v)));
-    const startsMeaningfulWord = variants => song._words.some(
-        w => !BOILERPLATE.has(w) && variants.some(v => w.startsWith(v)));
+    if (variantsPerToken.every((variants, i) =>
+        startsWord(text, variants, true) || joinsNeighbour(text, variantsPerToken, i))) return 3;
+    if (variantsPerToken.every(variants => startsWord(text, variants, false))) return 4;
 
-    if (variantsPerToken.every(startsMeaningfulWord)) return 2;
-    if (variantsPerToken.every(startsWord)) return 3;
-
-    if (fullVariants.some(fv => song._searchCode.includes(fv))) return 4;
-    return 5;
+    if (fullVariants.some(fv => song._searchCode.includes(fv))) return 5;
+    return 6;
 }
 
-// Strip the private underscore fields before posting back to the UI thread;
-// structured-clone of 43k word arrays on every keystroke is wasted work.
-function publicSongs(list) {
-    return list.map(s => ({
-        DateString: s.DateString,
-        SongCode: s.SongCode,
-        TitleAndArtist: s.TitleAndArtist,
-        JapaneseOnly: s.JapaneseOnly
-    }));
+function startsWord(text, variants, meaningful) {
+    return variants.some(v => {
+        for (let i = text.indexOf(v); i !== -1; i = text.indexOf(v, i + 1)) {
+            if (!WORD_SPLIT_RE.test(text[i - 1])) continue;
+            if (!meaningful) return true;
+            let end = i + v.length;
+            while (!WORD_SPLIT_RE.test(text[end])) end++;
+            if (!BOILERPLATE.has(text.slice(i, end))) return true;
+        }
+        return false;
+    });
+}
+
+// "utada hikaru" is one word in KaraPlayer's readings: "utadahikaru".
+function joinsNeighbour(text, variantsPerToken, i) {
+    return [i - 1, i + 1].some(n => variantsPerToken[n]?.some(
+        before => variantsPerToken[i].some(v => text.includes(before + v))));
+}
+
+// Strip the private underscore fields, and send only the songs the table shows.
+function postResults(songs, tokens, fuzzy) {
+    self.postMessage({
+        type: 'results',
+        songs: songs.slice(0, MAX_DISPLAY_ITEMS).map(s => ({
+            SongCode: s.SongCode,
+            TitleAndArtist: s.TitleAndArtist,
+            JapaneseOnly: s.JapaneseOnly,
+            Video: s.Video
+        })),
+        total: songs.length,
+        tokens: tokens,
+        fuzzy: fuzzy
+    });
 }

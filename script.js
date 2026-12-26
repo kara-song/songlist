@@ -6,8 +6,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let songWorker;
     let debounceTimer;
 
-    const MAX_DISPLAY_ITEMS = 450; // Max items to render in the table
-
     // --- 0. Normalization for highlighting -------------------------------
     // Mirrors normalize() in filterWorker.js (keep the two in sync), but is
     // applied per character so we can map positions in the normalized string
@@ -99,18 +97,25 @@ document.addEventListener('DOMContentLoaded', () => {
         searchInput.disabled = true;
 
         if (window.Worker) {
-            songWorker = new Worker('filterWorker.js');
+            songWorker = new Worker('filterWorker.js?v=2');
 
             // Handle messages from the worker
             songWorker.onmessage = function(event) {
-                if (event.data.type === 'loaded') {
+                if (event.data.type === 'progress') {
+                    songCountElement.textContent = `Loading songs... ${event.data.percent}%`;
+                } else if (event.data.type === 'loaded') {
                     songCountElement.textContent = `Ready. ${event.data.totalSongs} songs loaded. Type to search.`;
                     searchInput.disabled = false;
                     searchInput.focus();
                     // Trigger initial display of all songs (or first page of them)
                     songWorker.postMessage({ type: 'filter', term: '' });
                 } else if (event.data.type === 'results') {
-                    renderSongList(event.data.songs, event.data.tokens, event.data.fuzzy);
+                    renderSongList(event.data.songs, event.data.total, event.data.tokens, event.data.fuzzy);
+                } else if (event.data.type === 'error') {
+                    console.error("Could not load the song list:", event.data.message);
+                    songListBody.innerHTML = `<tr><td colspan="2">Error loading song data.</td></tr>`;
+                    songCountElement.textContent = "Failed to load song data.";
+                    searchInput.disabled = true;
                 }
             };
 
@@ -120,23 +125,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 searchInput.disabled = true;
             };
 
-            // Fetch JSON and send to worker
-            fetch('KaraokeList_Auto.json')
-                .then(response => {
-                    if (!response.ok) {
-                        throw new Error(`HTTP error! status: ${response.status}`);
-                    }
-                    return response.json();
-                })
-                .then(songs => {
-                    songWorker.postMessage({ type: 'load', songs: songs });
-                })
-                .catch(error => {
-                    console.error("Could not load songs.json:", error);
-                    songListBody.innerHTML = `<tr><td colspan="3">Error loading song data.</td></tr>`;
-                    songCountElement.textContent = "Failed to load song data.";
-                    searchInput.disabled = true;
-                });
+            // The worker fetches the list itself, so the page stays responsive.
+            songWorker.postMessage({ type: 'load' });
 
         } else {
             // Fallback if Web Workers are not supported
@@ -146,27 +136,22 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // --- 2. Render Song List in the Table (handles MAX_DISPLAY_ITEMS) ---
-    function renderSongList(filteredSongs, tokens, fuzzy) {
+    // --- 2. Render Song List in the Table (the worker sends at most MAX_DISPLAY_ITEMS) ---
+    function renderSongList(songs, totalMatches, tokens, fuzzy) {
         songListBody.innerHTML = ''; // Clear existing rows
 
-        const totalMatches = filteredSongs.length;
-
         if (totalMatches === 0) {
-            songListBody.innerHTML = `<tr><td colspan="3">No songs found.</td></tr>`;
+            songListBody.innerHTML = `<tr><td colspan="2">No songs found.</td></tr>`;
             updateSongCount(0, 0, fuzzy);
             return;
         }
 
         const fragment = document.createDocumentFragment();
-        const itemsToDisplay = filteredSongs.slice(0, MAX_DISPLAY_ITEMS);
 
-        itemsToDisplay.forEach(song => {
+        songs.forEach(song => {
             const row = document.createElement('tr');
-            row.dataset.songcode = song.SongCode; // Store song code for double-click
-
-            const dateCell = document.createElement('td');
-            dateCell.textContent = song.DateString;
+            row.dataset.songcode = song.SongCode; // Store song code for copying
+            if (song.Video) row.dataset.video = song.SongCode; // Only videos open on double-click
 
             const titleCell = document.createElement('td');
             fillCellWithHighlights(titleCell, song.TitleAndArtist, tokens);
@@ -191,7 +176,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // shown as a button-style chip on phones via the CSS media query.
             const playCell = document.createElement('td');
             playCell.classList.add('play-cell');
-            if (song.SongCode && song.SongCode !== 'N/A') {
+            if (song.Video) {
                 const playLink = document.createElement('a');
                 playLink.href = `https://youtu.be/${song.SongCode}`;
                 playLink.target = '_blank';
@@ -200,14 +185,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 playCell.appendChild(playLink);
             }
 
-            row.appendChild(dateCell);
             row.appendChild(titleCell);
             row.appendChild(codeCell);
             row.appendChild(playCell);
             fragment.appendChild(row);
         });
         songListBody.appendChild(fragment);
-        updateSongCount(itemsToDisplay.length, totalMatches, fuzzy);
+        updateSongCount(songs.length, totalMatches, fuzzy);
     }
 
     // --- 3. Update Song Count ---
@@ -261,9 +245,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const targetRow = event.target.closest('tr');
         if (!targetRow) return;
 
-        const songCode = targetRow.dataset.songcode;
-        if (songCode && songCode !== "N/A") {
-            window.open(`https://youtu.be/${songCode}`, '_blank');
+        const videoId = targetRow.dataset.video;
+        if (videoId) {
+            window.open(`https://youtu.be/${videoId}`, '_blank');
         }
     });
 
